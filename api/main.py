@@ -3,13 +3,19 @@ from pathlib import Path
 from typing import Any, Dict
 import joblib
 import sklearn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
 from src.preprocessing import extract_inference_features
 
 DEFAULT_MODEL_PATH = Path(__file__).resolve().parent.parent / "model" / "bundled_pipeline.joblib"
 MODEL_PATH = os.getenv("MODEL_BUNDLE_PATH", str(DEFAULT_MODEL_PATH))
+PREDICT_RATE_LIMIT = os.getenv("PREDICT_RATE_LIMIT", "100/minute")
+DEFAULT_RATE_LIMIT = os.getenv("DEFAULT_RATE_LIMIT", "60/minute")
+RATE_LIMIT_STORAGE_URI = os.getenv("REDIS_URL", "memory://")
 
 MNB_PARAM_KEYS = ("alpha", "fit_prior")
 CNB_PARAM_KEYS = ("alpha", "norm")
@@ -24,6 +30,14 @@ RF_PARAM_KEYS = (
     "random_state",
     "n_jobs",
 )
+
+
+def get_client_ip(request: Request) -> str:
+    forwarded = request.headers.get("X-Forwarded-For")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    return get_remote_address(request)
+
 
 try:
     bundle = joblib.load(MODEL_PATH)
@@ -52,7 +66,11 @@ except Exception as e:
     classes = []
     MODEL_LOAD_ERROR = str(e)
 
+limiter = Limiter(key_func=get_client_ip, storage_uri=RATE_LIMIT_STORAGE_URI)
+
 app = FastAPI(title="SMS Scam Classifier API")
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 app.add_middleware(
     CORSMiddleware,
@@ -82,7 +100,7 @@ def _ensure_loaded() -> None:
         raise HTTPException(status_code=503, detail=f"Model not loaded: {MODEL_LOAD_ERROR}")
 
 
-def _predict(model, model_name: str, raw_text: str) -> PredictionResponse:
+def _predict(model: Any, model_name: str, raw_text: str) -> PredictionResponse:
     _ensure_loaded()
     if model is None:
         raise HTTPException(status_code=503, detail=f"{model_name} is not available.")
@@ -107,7 +125,8 @@ def _predict(model, model_name: str, raw_text: str) -> PredictionResponse:
 
 
 @app.get("/")
-def home() -> Dict[str, Any]:
+@limiter.limit(DEFAULT_RATE_LIMIT)
+def home(request: Request) -> Dict[str, Any]:
     return {
         "message": "SMS Scam Classifier",
         "status": "Running" if MODEL_LOAD_ERROR is None else "Model loading failed",
@@ -120,7 +139,8 @@ def home() -> Dict[str, Any]:
 
 
 @app.get("/health")
-def health() -> Dict[str, Any]:
+@limiter.exempt
+def health(request: Request) -> Dict[str, Any]:
     _ensure_loaded()
     return {
         "status": "Running",
@@ -129,33 +149,39 @@ def health() -> Dict[str, Any]:
 
 
 @app.get("/mnb/parameters")
-def mnb_parameters() -> Dict[str, Any]:
+@limiter.limit(DEFAULT_RATE_LIMIT)
+def mnb_parameters(request: Request) -> Dict[str, Any]:
     _ensure_loaded()
     return mnb_params
 
 
 @app.get("/cnb/parameters")
-def cnb_parameters() -> Dict[str, Any]:
+@limiter.limit(DEFAULT_RATE_LIMIT)
+def cnb_parameters(request: Request) -> Dict[str, Any]:
     _ensure_loaded()
     return cnb_params
 
 
 @app.get("/rf/parameters")
-def rf_parameters() -> Dict[str, Any]:
+@limiter.limit(DEFAULT_RATE_LIMIT)
+def rf_parameters(request: Request) -> Dict[str, Any]:
     _ensure_loaded()
     return rf_params
 
 
 @app.post("/mnb/predict", response_model=PredictionResponse)
-def mnb_predict(request: SMSRequest) -> PredictionResponse:
-    return _predict(mnb_model, "MultinomialNB", request.sms_message)
+@limiter.limit(PREDICT_RATE_LIMIT)
+def mnb_predict(request: Request, payload: SMSRequest) -> PredictionResponse:
+    return _predict(mnb_model, "MultinomialNB", payload.sms_message)
 
 
 @app.post("/cnb/predict", response_model=PredictionResponse)
-def cnb_predict(request: SMSRequest) -> PredictionResponse:
-    return _predict(cnb_model, "ComplementNB", request.sms_message)
+@limiter.limit(PREDICT_RATE_LIMIT)
+def cnb_predict(request: Request, payload: SMSRequest) -> PredictionResponse:
+    return _predict(cnb_model, "ComplementNB", payload.sms_message)
 
 
 @app.post("/rf/predict", response_model=PredictionResponse)
-def rf_predict(request: SMSRequest) -> PredictionResponse:
-    return _predict(rf_model, "RandomForestClassifier", request.sms_message)
+@limiter.limit(PREDICT_RATE_LIMIT)
+def rf_predict(request: Request, payload: SMSRequest) -> PredictionResponse:
+    return _predict(rf_model, "RandomForestClassifier", payload.sms_message)

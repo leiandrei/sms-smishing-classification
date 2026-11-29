@@ -1,7 +1,7 @@
 import pytest
 from fastapi.testclient import TestClient
 import api.main as main_module
-from api.main import app
+from api.main import app, limiter
 from src.preprocessing import extract_inference_features
 
 client = TestClient(app)
@@ -32,6 +32,13 @@ PARAMETER_ENDPOINTS = [
         },
     ),
 ]
+
+
+@pytest.fixture(autouse=True)
+def reset_rate_limiter():
+    limiter.reset()
+    yield
+    limiter.reset()
 
 
 def test_home():
@@ -167,6 +174,51 @@ def test_predict_domain_cases(endpoint, _, text, expected_label):
     data = response.json()
     assert data["label"] == expected_label
     assert data["confidence"] > 0.5
+
+
+def test_predict_rate_limit_enforced():
+    limit_count = int(main_module.PREDICT_RATE_LIMIT.split("/")[0])
+    payload = {"sms_message": "Kumusta ka na?"}
+
+    for _ in range(limit_count):
+        response = client.post("/mnb/predict", json=payload)
+        assert response.status_code == 200
+
+    blocked = client.post("/mnb/predict", json=payload)
+    assert blocked.status_code == 429
+
+
+def test_rate_limit_isolates_forwarded_ips():
+    limit_count = int(main_module.PREDICT_RATE_LIMIT.split("/")[0])
+    payload = {"sms_message": "Kumusta ka na?"}
+
+    for _ in range(limit_count):
+        response = client.post(
+            "/mnb/predict",
+            json=payload,
+            headers={"X-Forwarded-For": "203.0.113.10, 10.0.0.1"},
+        )
+        assert response.status_code == 200
+
+    blocked_first_ip = client.post(
+        "/mnb/predict",
+        json=payload,
+        headers={"X-Forwarded-For": "203.0.113.10, 10.0.0.1"},
+    )
+    assert blocked_first_ip.status_code == 429
+
+    allowed_second_ip = client.post(
+        "/mnb/predict",
+        json=payload,
+        headers={"X-Forwarded-For": "203.0.113.25, 10.0.0.1"},
+    )
+    assert allowed_second_ip.status_code == 200
+
+
+def test_health_exempt_from_rate_limit():
+    for _ in range(75):
+        response = client.get("/health")
+        assert response.status_code == 200
 
 
 def test_service_unavailable_when_bundle_fails(monkeypatch):
